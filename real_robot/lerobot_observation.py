@@ -43,6 +43,14 @@ class LeRobotObservation:
             raise ValueError("Configure a distinct output name for each selected camera")
         if set(self.camera_map) - set(robot.cameras):
             raise ValueError("camera_map contains cameras absent from the LeRobot driver")
+        from .image_calibration import ImageRectifier
+
+        calibrations = settings.get("image_calibration", {})
+        if set(calibrations) - set(self.camera_map):
+            raise ValueError("image_calibration contains cameras absent from camera_map")
+        if calibrations and callable(getattr(site, "rectify_image", None)):
+            raise ValueError("Use image_calibration or site.rectify_image to avoid double rectification")
+        self.rectifiers = {name: ImageRectifier(value) for name, value in calibrations.items()}
         self.timeout_s = float(settings.get("capture_timeout_s", 2.0))
         if not math.isfinite(self.timeout_s) or self.timeout_s <= 0:
             raise ValueError("capture_timeout_s must be positive and finite")
@@ -85,6 +93,8 @@ class LeRobotObservation:
             rgb = np.asarray(obs[src])
             if rectify is not None:
                 rgb = np.asarray(rectify(src, rgb))
+            elif src in self.rectifiers:
+                rgb = self.rectifiers[src](rgb)
             if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
                 raise ValueError(f"{src} must supply a rectified HWC uint8 RGB image")
             images[dst] = ImageFrame(rgb.copy(), exposures[src])

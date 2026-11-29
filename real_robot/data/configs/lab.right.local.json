@@ -1,0 +1,298 @@
+{
+  "backend": "lab",
+  "frame": "right_piper_base",
+  "video_fps": 15,
+  "driver": {
+    "robot_type": "piper_follower",
+    "robot_id": "right_piper_static",
+    "cameras": {
+      "top": {
+        "type": "intelrealsense",
+        "serial_number_or_name": "262722071260",
+        "width": 1920,
+        "height": 1080,
+        "fps": 15,
+        "color_mode": "rgb",
+        "use_depth": false,
+        "rotation": 0,
+        "warmup_s": 2
+      }
+    },
+    "camera_map": {
+      "top": "top"
+    },
+    "robot_options": {
+      "can_name": "right_follower"
+    },
+    "motor_keys": {
+      "right": [
+        "joint_1.pos",
+        "joint_2.pos",
+        "joint_3.pos",
+        "joint_4.pos",
+        "joint_5.pos",
+        "joint_6.pos",
+        "gripper.pos"
+      ]
+    },
+    "state_scale": [
+      1.7453292519943296e-05,
+      1.7453292519943296e-05,
+      1.7453292519943296e-05,
+      1.7453292519943296e-05,
+      1.7453292519943296e-05,
+      1.7453292519943296e-05,
+      1e-06
+    ],
+    "action_scale": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "site_module": "real_robot.piper_realsense_site",
+    "flange_fk": "piper_urdf",
+    "motion_timeout_s": 40
+  },
+  "cameras": {
+    "top": {
+      "mount": "fixed",
+      "K": [
+        [
+          1356.7672119140625,
+          0.0,
+          961.518310546875
+        ],
+        [
+          0.0,
+          1353.9486083984375,
+          553.8738403320312
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "image_size": [
+        1920,
+        1080
+      ],
+      "T_W_camera": [
+        [
+          0.019972727841955695,
+          0.8513131122742009,
+          -0.5242776697634223,
+          0.6395681755265095
+        ],
+        [
+          0.9997954989714638,
+          -0.018669097755332705,
+          0.007773353549397498,
+          0.3287295403275146
+        ],
+        [
+          -0.003170233264806081,
+          -0.5243257095155789,
+          -0.8515118906756568,
+          0.6801332239685496
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "view_tolerance_ns": 15000000,
+  "state_tolerance_ns": 15000000,
+  "robot_asset": {
+    "urdf": "../assets/piper_description/urdf/piper_description.urdf",
+    "packages": {
+      "piper_description": "../assets/piper_description"
+    },
+    "instances": [
+      {
+        "arm": "right",
+        "joints": {
+          "joint1": {
+            "state": "right.joints.0"
+          },
+          "joint2": {
+            "state": "right.joints.1"
+          },
+          "joint3": {
+            "state": "right.joints.2"
+          },
+          "joint4": {
+            "state": "right.joints.3"
+          },
+          "joint5": {
+            "state": "right.joints.4"
+          },
+          "joint6": {
+            "state": "right.joints.5"
+          },
+          "joint7": {
+            "state": "right.gripper_width_m",
+            "scale": 0.5
+          },
+          "joint8": {
+            "state": "right.gripper_width_m",
+            "scale": -0.5
+          }
+        }
+      }
+    ]
+  },
+  "reconstruction": {
+    "runtime": "../../../runtime",
+    "model": "gpt-6-astra",
+    "reasoning": "high"
+  },
+  "arms": {
+    "right": {
+      "T_W_base": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_flange_tcp": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.095
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "max_gripper_width_m": 0.08
+    }
+  },
+  "calibration_status": {
+    "status": "user_supplied_dual_arm_calibration",
+    "camera_serial": "262722071260",
+    "intrinsics_source": "/home/embodied/zhoukr/robo_age/calibration/realsense_intrinsics_262722071260_1920x1080.json",
+    "right_extrinsics_source": "/home/embodied/zhoukr/robo_age/calibration/outputs/right_arm/camera_to_base.json",
+    "left_extrinsics_source": "/home/embodied/zhoukr/robo_age/calibration/outputs/left_arm/camera_to_base.json",
+    "right_reprojection_rmse_px": 0.49004700779914856,
+    "left_reprojection_rmse_px": 0.6801294088363647,
+    "right_board_mount_assumption": "Board A has the same pose relative to each robot base.",
+    "T_W_leftbase": [
+      [
+        0.9991678253821752,
+        -0.019016822310246536,
+        0.03608347530761119,
+        -0.01740667287369546
+      ],
+      [
+        0.018750174253068998,
+        0.9997944426336483,
+        0.007713847571167817,
+        0.6955930965426893
+      ],
+      [
+        -0.03622275095204702,
+        -0.007030856853339342,
+        0.9993190078075037,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "distortion_model": "distortion.inverse_brown_conrady",
+    "dist_coeffs": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  "table_height_m": -0.012,
+  "tool_geometry_source": {
+    "source": "user supplied 2026-11-23",
+    "flange_to_tcp_m": 0.095,
+    "translation_axis": "flange local +Z",
+    "rotation_offset": "identity (assumed aligned TCP axes)",
+    "table_height_m": -0.012
+  },
+  "collision": {
+    "exclude_object_ids": ["wall", "rear_wall"],
+    "robot_spec": {
+      "urdf": "../assets/piper_description/urdf/piper_description.urdf",
+      "packages": {
+        "piper_description": "../assets/piper_description"
+      },
+      "joint_names": [
+        "joint1",
+        "joint2",
+        "joint3",
+        "joint4",
+        "joint5",
+        "joint6"
+      ],
+      "ee_link": "link6",
+      "finger_joints": [
+        "joint7",
+        "joint8"
+      ],
+      "finger_links": [
+        "link7",
+        "link8"
+      ],
+      "finger_scale_m": 0.03485,
+      "finger_scales_m": {
+        "joint7": 0.03485,
+        "joint8": -0.03485
+      }
+    }
+  }
+}

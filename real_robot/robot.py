@@ -43,8 +43,18 @@ class PhysicalRobot(RobotBase):
     def task(self):
         return self._backend.instruction
 
-    def move_to(self, xyz, rotation=None, *, arm=None, path="auto"):
-        """Move the selected TCP to world xyz meters. Specify arm="left" or "right" for two arms."""
+    def camera_calibration(self, camera):
+        """Get K, T_W_camera (camera to world), and [width, height] for the current RGB view."""
+        views, _ = self._backend.snapshot()
+        for view in views:
+            if view["view_id"] == camera:
+                height, width = view["image"].shape[:2]
+                return {"K": np.asarray(view["K"]).tolist(), "T_W_camera": view["T_W_C"].tolist(),
+                        "image_size": [width, height]}
+        raise ValueError(f"No geometric calibration for {camera}")
+
+    def move_to(self, xyz, rotation=None, *, arm=None, path="auto", placement=False):
+        """Move the TCP in world meters. On checked placement tasks, use placement=True to descend before release."""
         arm = self._backend.select_arm(arm)
         if path not in ("auto", "line"):
             raise ValueError("path must be auto or line")
@@ -52,15 +62,18 @@ class PhysicalRobot(RobotBase):
         position = np.asarray(xyz, float)
         if position.shape != (3,):
             raise ValueError("xyz must contain three coordinates")
+        if placement and position[2] >= target[2, 3]:
+            raise ValueError("Final placement must lower the TCP")
         target[:3, 3] = position
         if rotation is not None:
             matrix = np.asarray(rotation, float)
             if matrix.shape != (3, 3):
                 raise ValueError("rotation must be a 3x3 matrix")
             target[:3, :3] = matrix
-        return self._stateful(
-            "move_pose", {"arm": arm, "T_W_tcp": rigid(target).tolist(), "path": path}, dict
-        )
+        args = {"arm": arm, "T_W_tcp": rigid(target).tolist(), "path": path}
+        if placement:
+            args["placement"] = True
+        return self._stateful("move_pose", args, dict)
 
     def retreat(self, delta_xyz, *, arm=None):
         """Withdraw along a selected world-frame displacement using the site line planner."""
@@ -76,20 +89,23 @@ class PhysicalRobot(RobotBase):
         arm = self._backend.select_arm(arm)
         return self._stateful("move_pose", {"arm": arm, "path": "home"}, dict)
 
-    def set_gripper(self, width_m, *, arm=None):
-        """Set the absolute jaw opening in meters. Zero requests a close."""
+    def set_gripper(self, width_m, *, arm=None, final=False):
+        """Set jaw opening in meters. Use final=True to release the cover and lock actions in the cup task."""
         arm = self._backend.select_arm(arm)
         width = float(width_m)
         if not 0 <= width <= self._backend.max_widths[arm]:
             raise ValueError("Requested width outside the calibrated range")
         current = self.state()[arm]["gripper_width_m"]
         direction = 1 if width == 0 or width < current else -1
+        if final and width <= current:
+            raise ValueError("Final release must increase the jaw opening")
         return self._stateful(
             "grip",
             {
                 "arm": arm,
                 "gripper": direction,
                 "opening": width / self._backend.max_widths[arm],
+                **({"final_release": True} if final else {}),
             },
             dict,
         )

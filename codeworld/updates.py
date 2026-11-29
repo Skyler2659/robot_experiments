@@ -47,6 +47,9 @@ def _integrate_observation(world, observation, proposals, *, expected_revision, 
             ):
                 raise ValueError(key + " must contain three booleans")
             row[key] = axes
+        if not any(row["translation_observed_axes"] + row["orientation_observed_axes"]):
+            fit_failed[oid] = "No pose axis observed; keep the prior pending RGB confirmation"
+            continue
         normalized[oid] = row
     with (world.root / "state/update.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

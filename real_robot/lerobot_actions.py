@@ -90,6 +90,7 @@ class LeRobotActions:
         self.dispatch = threading.Lock()
         self.stop_lock = threading.Lock()
         self.issued = False
+        self.motion_unconfirmed = False
         self.hold = {}
         self.timeout = float(settings.get("motion_timeout_s", 10))
         self.poll = float(settings.get("poll_interval_s", 0.02))
@@ -106,24 +107,30 @@ class LeRobotActions:
         if not np.isfinite(limits).all() or (limits <= 0).any():
             raise ValueError("Motion tolerances, timeout, and polling interval must be positive")
 
-    def _stop(self):
+    def _stop(self, *, only_unconfirmed=False):
         self.cancelled.set()
         with self.stop_lock:
             # Interrupt a blocked driver write immediately, then wait until no
             # write can still land. The site stop hook is global and idempotent.
             if not self.dispatch.acquire(blocking=False):
-                self.stop_robot(self.robot)
+                if not only_unconfirmed or self.motion_unconfirmed:
+                    self.stop_robot(self.robot)
                 self.dispatch.acquire()
             try:
-                if self.issued:
+                if self.issued and (not only_unconfirmed or self.motion_unconfirmed):
                     self.stop_robot(self.robot)
                     self.issued = False
+                    self.motion_unconfirmed = False
             finally:
                 self.dispatch.release()
         return {"status": "completed"}
 
+    def stop_for_close(self, *, hold_position):
+        self._stop(only_unconfirmed=hold_position)
+
     def _feedback(self):
-        obs = self.robot.get_observation()
+        read = getattr(self.robot, "get_motor_observation", self.robot.get_observation)
+        obs = read()
         meta = (
             self.observation_metadata(self.robot, obs)
             if self.observation_metadata
@@ -282,8 +289,14 @@ class LeRobotActions:
                 return {
                     "status": "blocked", "moved": False,
                     "collision_check": verdict,
-                    "message": f"Controller path check: {verdict['status']}",
+                    "message": verdict.get("reason") or f"Controller path check: {verdict['status']}",
                 }
+            if verdict.get("manual_reviewed"):
+                confirmed, _ = self._feedback()
+                if any(not np.all(np.abs(confirmed[side] - row) <= self.tolerance)
+                       for side, row in measured.items()):
+                    return {"status": "blocked", "moved": False,
+                            "message": "Robot state changed while waiting for approval"}
 
         closing = kind == "grip" and width < measured[arm][-1]
         contact = False
@@ -293,9 +306,19 @@ class LeRobotActions:
                 targets[arm] = np.r_[q, width]
                 packet = self.layout.encode(targets, action_scale)
                 with self.dispatch:
+                    pending = self.motion_unconfirmed
+                    # Publish the pending write before checking cancellation so
+                    # close can interrupt a write that races with cancellation.
+                    self.motion_unconfirmed = True
                     if self.cancelled.is_set():
-                        return {"status": "failed", "terminal": True, "moved": bool(index), "message": "Motion stopped"}
+                        self.motion_unconfirmed = pending
+                        if index == 0:
+                            return {"status": "blocked", "terminal": True, "moved": False,
+                                    "message": "Stopped before dispatch"}
+                        return {"status": "failed", "terminal": True,
+                                "message": "Stopped between waypoints"}
                     if time.monotonic() >= deadline:
+                        self.motion_unconfirmed = pending
                         raise TimeoutError("PiPER motion exceeded its deadline")
                     self.issued = True
                     sent_ns = time.monotonic_ns()
@@ -329,13 +352,16 @@ class LeRobotActions:
                     self.cancelled.wait(self.poll)
                 if self.cancelled.is_set():
                     return {"status": "failed", "terminal": True, "message": "Stopped during motion"}
-            self.hold = targets
+            with self.dispatch:
+                if self.cancelled.is_set():
+                    return {"status": "failed", "terminal": True, "message": "Stopped during motion"}
+                self.hold = targets
+                self.motion_unconfirmed = False
             displacement = {
                 "joint_change_rad": (actual[:6] - measured[arm][:6]).tolist(),
                 "width_change_m": float(actual[-1] - measured[arm][-1]),
             }
-            # A completed stroke can establish contact with no measurable displacement.
-            # Keep that case eligible for the post-action visual review.
+            # An unchanged stroke can establish contact and still needs a visual review.
             changed = bool(np.any(np.abs(actual - measured[arm]) > self.tolerance))
             return {
                 "status": "completed",
