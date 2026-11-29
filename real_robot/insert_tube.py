@@ -251,6 +251,9 @@ def launch(args, parser):
         if output.exists():
             raise ValueError(f"输出目录已存在：{output}")
         reuse_world = not baseline and (args.reuse_world or cfg.get("reuse_world_by_default", False))
+        if args.task == "insert" and not args.scripted:
+            cfg.update(single_placement=False, single_grasp_attempt=False,
+                       require_placement_descent=False, lock_after_final_release=False)
         if separate_scene:
             reuse_world = False
             cfg.update(single_placement=False, single_grasp_attempt=False,
@@ -368,8 +371,6 @@ def launch(args, parser):
             if not cfg.get("prior_world"):
                 raise ValueError("Pyrualean 真机运行需要固定工位碰撞几何")
             fixed_motion_guard(cfg, path.parent)
-            if not tower and not separate_scene:
-                cfg["single_placement"] = True
         elif reuse_world:
             if not cfg.get("prior_world") or not (path.parent / cfg["prior_world"]).is_dir():
                 raise ValueError("场景复用需要配置中有可读取的 prior_world 目录")
@@ -384,12 +385,9 @@ def launch(args, parser):
         target = json.loads(task_file.read_text())[args.task]
         if args.instruction:
             target = f"{target} 补充指令：{args.instruction}" if tube_placement or separate_scene else args.instruction
-        if cup_hang and not baseline:
+        if cup_hang:
             target += (
-                " 为保护实验器材，红架 red_rack 的后枝 branch_lower_upswept 禁止挂杯，"
-                "从候选中排除。只允许选择 branch_upper_upswept、branch_longitudinal 或"
-                " branch_transverse 作为挂杯目标。"
-                " 抓取时用当轮顶视和模型核对杯沿抓点，先在杯沿上方对准，再从上方沿已检查的路径下探。"
+                " 抓取时用当轮顶视核对杯沿抓点，先在杯沿上方对准，再从上方沿已检查的路径下探。"
                 " 下探前和闭爪前分别调用 display(robo.artifact('r_wrist.png'))，结合顶视检查两侧夹指实际"
                 " 位于杯沿内外两侧。若画面不足以确认，先在安全高度调整观察位姿。"
                 " 若夹指未对准或杯子发生位移，先撤回到安全高度，更新杯子位姿并重新对准后再闭爪。"
@@ -397,9 +395,16 @@ def launch(args, parser):
             )
         instruction = f"{target} 仅使用{label}。按观测结果报告成功或失败。"
     else:
-        target = args.instruction or f"把桌上的试管放进试管架从左数第{args.hole}个孔，管口朝上。"
-        report = "按观测结果报告成功或失败" if baseline else "再报告成功"
-        instruction = f"{target} 仅使用{label}。确认放置结果，撤离管架并返回初始位姿，{report}。"
+        target = f"把桌上的试管放进试管架从左数第{args.hole}个孔，管口朝上。用当轮标定顶视定位试管和目标孔。"
+        if side == "right":
+            target += (
+                "抓起后、接近目标孔且下探前、松爪撤离后，分别执行 display(robo.artifact('r_wrist.png'))，"
+                "结合腕部实拍和顶视判断是否夹牢、对孔、放好。"
+            )
+        instruction = (
+            f"{args.instruction or target} 仅使用{label}。如未放好，可在安全条件下重新抓取和放置。"
+            "确认放置结果，撤离管架并返回初始位姿，按观测结果报告成功或失败。"
+        )
 
     def command(config):
         cmd = [sys.executable, "-m", "real_robot", "run", "--task", args.task,
@@ -430,7 +435,7 @@ def launch(args, parser):
                 print("放置规则：松爪前可调整路径；首次放置松爪后锁定再次放置。")
         if baseline:
             print("场景模式：直接读取相机 RGB，固定工位几何仅用于底层碰撞检查")
-            if not tube_placement and not tower and not separate_scene:
+            if cfg.get("single_placement") and not tube_placement:
                 print("放置规则：检测到夹持接触后，首次有效开爪锁定后续闭爪")
         elif reuse_world:
             print(f"场景模式：复用 {path.parent / cfg['prior_world']}")
