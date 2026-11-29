@@ -69,6 +69,17 @@ class WorldInteraction:
             state = self.world.state()
             if self.read_at != {"revision": state["revision"], "host_step": live["step"]}:
                 raise RuntimeError("World changed before dispatch; read_context and use current targets")
+            policy = state.get("control_policy", {})
+            refresh = policy.get("refresh_imported_movable", [])
+            missing = [oid for oid in refresh
+                       if state["objects"][oid].get("pose_refresh")
+                       or state["objects"][oid].get("basis") != "rgb_agent_estimate"]
+            if missing:
+                raise RuntimeError(
+                    "Before the first action, update these imported poses with world.integrate_rgb: "
+                    + ", ".join(missing)
+                )
+            policy.pop("refresh_imported_movable", None)
             self._tracking_before = copy.deepcopy(state.get("tracking"))
             begin_action(state, live, tool, kwargs)
             atomic(self.world.state_path, state)

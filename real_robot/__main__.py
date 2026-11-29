@@ -1,4 +1,4 @@
-"""Launch the recorded integration check or a physical CodeWorld agent episode."""
+"""Launch a recorded integration check or a physical agent episode."""
 
 import argparse
 import json
@@ -83,15 +83,22 @@ def main(argv=None):
         cmd = subs.add_parser(mode)
         cmd.add_argument("--config", required=True, type=Path)
         cmd.add_argument("--output", type=Path)
+        if mode == "capture":
+            cmd.add_argument("--static", action="store_true",
+                             help="stationary single-arm snapshot; no enabling/homing, no exposure sync claim")
         if mode == "run":
-            cmd.add_argument("--task", choices=("insert", "pack", "tower"), required=True)
+            cmd.add_argument("--task", choices=tuple(read(DATA / "configs/tasks.json")), required=True)
             cmd.add_argument("--instruction", help="override the task text for the actual objects")
+            cmd.add_argument("--policy", choices=("codeworld", "pyrualean"), default="codeworld")
             cmd.add_argument("--model", default="gpt-6-astra", help="action policy model (default: %(default)s)")
+            cmd.add_argument("--reasoning", default="xhigh", help="action policy reasoning effort (default: %(default)s)")
             cmd.add_argument("--runtime", choices=("codex", "openai"), default="codex")
             cmd.add_argument("--base-url")
             cmd.add_argument("--api-key-env")
             cmd.add_argument("--budget-s", type=float, default=5400)
             cmd.add_argument("--max-turns", type=int, default=300)
+            cmd.add_argument("--manual-approval-dir", type=Path,
+                             help="Send tool approval requests to a directory for human review")
     args = parser.parse_args(argv)
     if args.cmd == "driver-info":
         from .lab import driver_info
@@ -108,6 +115,11 @@ def main(argv=None):
     if args.cmd == "demo":
         demo(out)
     elif args.cmd == "capture":
+        if args.static:
+            from .static_capture import capture_static
+
+            print(capture_static(read(args.config), out))
+            return 0
         host, _ = boot(
             Cell("capture", "Record a synchronized sample"), out, config_path=args.config.resolve()
         )
@@ -122,21 +134,43 @@ def main(argv=None):
         return 0
     else:
         path = args.config.resolve()
+        config = read(path)
+        approval_options = {}
+        if args.manual_approval_dir is not None:
+            if args.runtime != "codex":
+                parser.error("--manual-approval-dir requires the Codex runtime")
+            if config["backend"] == "lab" and not config.get("manual_motion_review"):
+                parser.error("Physical manual approval requires manual_motion_review in the site config")
+            approvals = args.manual_approval_dir.resolve()
+            if approvals != out / "approvals":
+                parser.error("Use the approvals subdirectory of the episode output")
+            approvals.mkdir(mode=0o700)
+            approval_options = {"codex_approval_dir": str(approvals)}
+        elif args.runtime == "codex" and config["backend"] == "lab":
+            approvals = out / "approvals"
+            approvals.mkdir(mode=0o700)
+            approval_options = {
+                "codex_approval_dir": str(approvals),
+                "codex_auto_approve": not config.get("manual_motion_review", False),
+            }
         task = read(DATA / "configs/tasks.json")[args.task]
         result = play_episode(
             Cell(args.task, args.instruction or task),
             out,
             arm="cells",
             robot="physical",
-            boot_options={"config_path": str(path), "record_video": True},
-            codeworld_config=str(path),
+            boot_options={"config_path": str(path), "record_video": True, "policy": args.policy},
+            codeworld_config=str(path) if args.policy == "codeworld" else None,
             model=args.model,
+            reasoning_effort=args.reasoning,
             runtime=args.runtime,
             base_url=args.base_url,
             api_key_env=args.api_key_env,
             budget_s=args.budget_s,
             max_turns=args.max_turns,
+            **approval_options,
         )
+        result["policy"] = args.policy
         report_path = out / "videos/recording.json"
         if report_path.is_file():
             result["recording"] = read(report_path)
@@ -145,9 +179,18 @@ def main(argv=None):
         if result["status"] == "completed" and result["recording"]["status"] != "completed":
             result["status"] = "recording_error"
             result["error"] = {"type": "RecordingError", "message": result["recording"]["error"]}
-        atomic(out / "result.json", result)
+        try:
+            atomic(out / "result.json", result)
+        except OSError as exc:
+            result.setdefault("log_error", {"type": type(exc).__name__, "message": str(exc)})
+            result["status"] = "error"
+            if result["error"] is None:
+                result["error"] = result["log_error"]
         print(
-            json.dumps({"output": str(out), "status": result["status"], "error": result["error"]})
+            json.dumps({
+                "output": str(out), "status": result["status"], "error": result["error"],
+                **({"log_error": result["log_error"]} if "log_error" in result else {}),
+            })
         )
         return 0 if result["status"] == "completed" and result.get("finish") else 1
     print(out / "result.json")

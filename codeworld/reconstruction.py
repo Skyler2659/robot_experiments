@@ -71,8 +71,8 @@ def reconstruct(
     """Build a world from selected calibrated RGB views and a public robot snapshot.
 
     config: runtime, model, reasoning, max_depth, max_cycles, timeout_s, codex,
-    optional codex_home. The supplied runtime contains Node/Three/Playwright and
-    the RCWM Python/rendering dependencies. No simulator or task metadata is used.
+    optional codex_home and visible_objects (labels requested for objects in the
+    assigned images). The supplied runtime contains the rendering dependencies.
     """
     output = Path(output).resolve()
     if output.exists():
@@ -158,6 +158,12 @@ def reconstruct(
         "input/camera_metadata.json uses OpenCV camera axes (+x right, +y down, +z forward); "
         "a Three.js camera uses +x right, +y up, -z forward. Convert the camera axes explicitly.\n"
     )
+    if visible := cfg.get("visible_objects"):
+        prompt += (
+            "\nUse these stable IDs for the following objects if supported by the assigned RGB. "
+            "Each must be separately modeled with movable=true. Never add an object absent from the RGB.\n"
+            + "\n".join(f"- {object_id}: {description}" for object_id, description in visible.items()) + "\n"
+        )
     (run / "solver_prompt.md").write_text(prompt)
     inp = run / "input"
     inp.mkdir()

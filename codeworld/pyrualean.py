@@ -122,7 +122,7 @@ class AgentWorld:
         self._robo._disabled_perception_tools = (
             frozenset({'locate', 'back_project', 'segment'}) if mode == 'codeworld' else frozenset())
 
-    def _enable_collision(self, config):
+    def _enable_collision(self, config, *, exclude_object_ids=()):
         from .collision import SceneCollision, x5_spec
         install = getattr(self._robo._backend, 'set_motion_checker', None)
         if install is None:
@@ -134,7 +134,8 @@ class AgentWorld:
         spec = config.get('robot_spec') or x5_spec(config['urdf'])
         self._collision = SceneCollision(self._world, spec,
             max_joint_increment=config.get('max_joint_increment_rad', .025),
-            max_finger_increment_m=config.get('max_finger_increment_m', .002))
+            max_finger_increment_m=config.get('max_finger_increment_m', .002),
+            exclude_object_ids=exclude_object_ids)
         install(self._collision.check)
         if select is not None:
             select(agent_selection)

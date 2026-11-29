@@ -8,8 +8,10 @@ __pycache__/
 /build/
 /dist/
 /runs/
+/videos/
 /runtime/
 lab.local.json
+lab.right.local.json
 .env
 .env.*
 .codex-home/

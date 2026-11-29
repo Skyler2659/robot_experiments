@@ -1,5 +1,33 @@
 # 双臂 PiPER 工作站接入
 
+## 当前工作站：右臂与单个 top 的静态采集
+
+本次实验的独立配置为 `real_robot/data/configs/lab.right.local.json`：使用
+`piper_follower`、`right_follower` 和 RealSense `262722071260` 作为唯一 `top`，
+图像为 1920×1080、RGB、15 fps、旋转 0°，关闭深度流。使用用户提供的
+`calibration/outputs/right_arm/camera_to_base.json` 对应外参及同序列号、同分辨率内参。
+原 USB 相机 `/dev/r_wrist` 的内参、外参和去畸变设置均不再用于这份配置。
+静态采集会验证实时序列号、分辨率、帧率、内参及零畸变系数，拒绝不匹配的设备/模式。
+左右臂新外参和内参的本次快照保存在 `runs/calibration-audit/new-dual-arm-calibration/`；
+右臂棋盘安装位姿与左臂相同的假设保留在 `calibration_status` 中。
+原 `lab.local.json` 的双臂配置保持不变。
+
+```bash
+python -m real_robot capture --config real_robot/data/configs/lab.right.local.json --static
+```
+
+该命令仅接收 CAN 反馈和读取相机，绕开 follower 的使能、回零和软失能流程，
+不需要尚未测量的 TCP 或最大夹爪开度。机械臂和物品应保持静止；程序会比较
+图像读取前后的关节、夹爪和法兰反馈，检测到变化时拒绝保存。
+输出为 `runs/capture-*/observations/*/capture.json` 和同目录的 `rgb.png`，
+包含关节角、米制夹爪开度、SDK 法兰位姿及原始反馈时间戳。
+相机仅记录宿主读取区间，`exposure_ns=null`、`metadata.synchronized=false`，
+不冒充曝光同步采集；该观测用于静态预览与重建检查。
+
+`--static` 不会接通 `run` 的动作后端。正式同步采集和策略执行仍需要
+工具标定、曝光同步、现场规划与停止接口。普通 `capture`/`run` 会先检查
+缺失的几何配置再打开驱动；当前 PiPER follower 的普通 `connect()` 会使能并回零。
+
 在实验室使用现场运行 `deploy/client.py` 的 PiPER 版 LeRobot Python 环境。真机包按相同的注册方式创建 `bi_piper_follower`，调用 `connect()`、`get_observation()`、`send_action()` 和 `disconnect()`。模型决策由本包启动，直接复用机器人端驱动。站点专用函数放在工作站上可导入的 Python 模块里，将模块名写入 `driver.site_module`。
 
 从仓库根目录执行下面两条命令，第一条从驱动对象列出电机键和相机名；第二条连接后只读一条原始观测并断开。两条命令均可在填写几何标定之前使用，不会调用 `send_action()`。
@@ -38,6 +66,12 @@ python -m real_robot driver-info --config real_robot/data/configs/lab.example.js
 
 `driver.cameras` 是传给机器人端驱动的采集配置。顶层 `cameras` 保存最终送入 CodeWorld 的视图标定。
 
+已有 OpenCV 针孔内参时，可在 `driver.image_calibration` 中按原始相机名填写
+`{"top": {"image_size": [640, 480], "raw_K": [[...], [...], [...]], "D": [...], "rectified_K": [[...], [...], [...]]}}`。
+采集端将使用原始内参 `raw_K` 和畸变系数 `D` 去畸变，输出到 `rectified_K` 定义的图像平面；
+顶层 `cameras.top.K` 应填写相同的 `rectified_K`。分辨率和旋转必须与标定图一致。
+此配置与站点的 `rectify_image()` 互斥，以免对同一图像重复去畸变。
+
 无硬件时可从仓库根目录运行 `python -m pip install -e ".[test]"`，再执行 `python -m pytest -q tests/test_lab_adapter.py tests/test_real_robot.py` 检查设备适配器和双臂三视角接口。`python -m real_robot demo` 可复现原单臂录制。现场配置保留需要测量的空值，回放数据和标定只用于合成示例。拿到现场数据后，从仓库根目录复制模板：
 
 ```bash
@@ -55,6 +89,8 @@ cp real_robot/data/configs/lab.example.json real_robot/data/configs/lab.local.js
 ```bash
 python -m codeworld.cli setup-runtime "$PWD/runtime"
 ```
+
+真机现场配置可在 `collision` 中设置 `"exclude_object_ids": ["wall", "rear_wall"]`，将现场确认不在机械臂扫掠范围内的重建背景留在画面和场景中。名单按对象 ID 精确匹配，只对标记为不可移动的重建物体生效。实测固定障碍物、已配置的桌面和夹持物体仍参与碰撞检查。实际排除的对象记录在 `integration.json` 和碰撞报告中。
 
 ### 腕部标定、运动能力与动作反馈
 

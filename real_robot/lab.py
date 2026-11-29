@@ -29,6 +29,9 @@ def make_lab_robot(settings):
     try:
         import draccus
         from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig  # noqa: F401
+        if any(camera.get("type") == "intelrealsense"
+               for camera in settings.get("cameras", {}).values()):
+            from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig  # noqa: F401
         from lerobot.robots import (
             RobotConfig,
             bi_piper_follower,  # noqa: F401 - registers the workstation driver
@@ -95,11 +98,15 @@ class LabAdapter:
         if site is None and settings.get("site_module"):
             site = import_module(settings["site_module"])
         self.robot = make_lab_robot(settings) if robot is None else robot
+        prepare_robot = getattr(site, "prepare_robot", None)
+        if prepare_robot is not None:
+            self.robot = prepare_robot(self.robot, settings)
         layout = MotorLayout(self.robot, settings)
         fk = _flange_fk(settings.get("flange_fk"))
         self.observation = LeRobotObservation(self.robot, settings, site, layout=layout, flange_fk=fk)
         self.rectifies_images = callable(getattr(site, "rectify_image", None))
         self._site_video = getattr(site, "read_video_frames", None)
+        self._site_timed_video = getattr(site, "read_timed_video_frames", None)
         self._video_ready = False
         self.actions = LeRobotActions(
             self.robot, settings, layout=layout, plan_move=getattr(site, "plan_move", None),
@@ -170,10 +177,24 @@ class LabAdapter:
         self._video_ready = True
         return result
 
+    def read_timed_video_frames(self):
+        if self._site_timed_video is None:
+            raise ValueError("Auxiliary recording requires a timed site video source")
+        self._connect()
+        frames, stamps = self._site_timed_video(self.robot)
+        mapping = self.observation.camera_map
+        return ({view: frames[source] for source, view in mapping.items()},
+                {view: stamps[source] for source, view in mapping.items()})
+
     def execute_action(self, command: dict, check_path=None) -> dict:
         if command["kind"] != "stop":
             self._connect()
         return self.actions.execute_action(command, check_path)
+
+    def stop_for_close(self):
+        self.actions.stop_for_close(
+            hold_position=getattr(self.robot, "holds_position_on_disconnect", False),
+        )
 
     def close(self):
         with self._lifecycle:
@@ -182,7 +203,7 @@ class LabAdapter:
             self._closed = True
             if self._connected:
                 try:
-                    self.actions.execute_action({"kind": "stop"})
+                    self.stop_for_close()
                 finally:
                     self.robot.disconnect()
                     self._connected = False

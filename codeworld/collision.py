@@ -150,10 +150,17 @@ def x5_spec(urdf):
 
 
 class SceneCollision:
-    def __init__(self, world, robot_spec, *, max_joint_increment=.025, max_finger_increment_m=.002):
+    def __init__(self, world, robot_spec, *, max_joint_increment=.025, max_finger_increment_m=.002,
+                 exclude_object_ids=(), fixed_only=False):
         import fcl
         self.fcl, self.world = fcl, world
         self.robot = RobotGeometry(robot_spec)
+        self.fixed_only = fixed_only
+        self.excluded_objects = frozenset(
+            oid for oid in exclude_object_ids if oid in world.objects()
+            and world.object_role(oid) == 'rigid_object'
+            and world.object(oid).get('movable') is False
+        )
         self.max_joint_increment = float(max_joint_increment)
         self.max_finger_increment_m = float(max_finger_increment_m)
         if not all(np.isfinite(x) and x > 0 for x in (self.max_joint_increment, self.max_finger_increment_m)):
@@ -301,8 +308,11 @@ class SceneCollision:
             (rules if current_geometry == rule['_geometry'] else invalidated).append(rule)
         object_geometry = {}
         object_poses = {}
+        excluded = self.excluded_objects - {row['object_id'] for row in owners.values()}
         for oid, row in state['objects'].items():
-            if self.world.object_role(oid) == 'robot_snapshot':
+            if oid in excluded or self.world.object_role(oid) == 'robot_snapshot':
+                continue
+            if self.fixed_only and self.world.object(oid).get('movable') is not False:
                 continue
             object_poses[oid] = rigid(row['T_W_object'])
             parts = row.get('assembly', {}).get('parts', {})
@@ -498,10 +508,14 @@ class SceneCollision:
                   'initial_contacts_to_escape': escape_seen,
                   'unchanged_initial_contacts': unchanged_seen,
                   'invalidated_contact_intents': invalidated,
-                  'coverage': 'sampled_URDF_and_reconstructed_meshes', 'max_joint_increment_rad': self.max_joint_increment,
+                  'excluded_objects': sorted(excluded),
+                  'coverage': ('sampled_URDF_and_fixed_obstacles' if self.fixed_only
+                               else 'sampled_URDF_and_reconstructed_meshes'),
+                  'max_joint_increment_rad': self.max_joint_increment,
                   'max_finger_increment_m': self.max_finger_increment_m,
                   'visual_fallback_links': self.robot.visual_fallback_links,
                   'unresolved_objects': [oid for oid, row in state['objects'].items()
+                                         if not self.fixed_only or oid in object_poses
                                          if row.get('review', {}).get('pose', {}).get('status') == 'unresolved']}
         self.last_report = result
         if self._in_action and phase == 'native_segment' and not hits:

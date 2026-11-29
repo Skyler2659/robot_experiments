@@ -3,13 +3,14 @@
 import re
 import threading
 import time
+import uuid
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
 
 import numpy as np
 from codeworld.observations import load, register_views
-from codeworld.world import atomic, rigid
+from codeworld.world import atomic, read as read_approval, rigid
 from scipy.spatial.transform import Rotation
 
 
@@ -61,19 +62,56 @@ class Backend:
         self.packets = {}
         self.lock = threading.Lock()
         self.last = None
+        self.single_placement = config.get("single_placement", False)
+        self.single_grasp_attempt = config.get("single_grasp_attempt", False)
+        self.grasp_attempted = False
+        self.grasp_contact = False
+        self.placement_released = False
+        self.require_placement_descent = config.get("require_placement_descent", False)
+        self.descent_reached = False
+        self.lock_after_final_release = config.get("lock_after_final_release", False)
+        self.final_release_locked = False
         self.video = None
+        self.wrist_recording = None
+        self.wrist_recording_name = "r_wrist"
+        self._paired_wrist = None
 
     def start_video(self):
         from .video import VideoRecorder
 
-        video = VideoRecorder(self.output, tuple(self.cameras), self.adapter.read_video_frames,
+        names = tuple(self.cameras)
+        source = self.adapter.read_video_frames
+        if spec := self.config.get("recording_wrist"):
+            from .wrist_recording import WristRecording
+
+            self.wrist_recording_name = spec.get("view_id", "r_wrist")
+            wrist_name = self.wrist_recording_name
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", wrist_name) or "top" not in names or wrist_name in names:
+                raise ValueError("Record-only wrist requires a top view and a distinct wrist name")
+            self.wrist_recording = WristRecording(spec)
+            names += (wrist_name,)
+            source = self._paired_video_frames
+        video = VideoRecorder(self.output, names, source,
                               fps=self.config.get("video_fps", 15))
         try:
+            if self.wrist_recording is not None:
+                self.wrist_recording.start()
             video.start()
         except BaseException as exc:
+            self._close_wrist()
             self._video_report(video, error=exc)
             raise
         self.video = video
+
+    def _paired_video_frames(self):
+        frames, stamps = self.adapter.read_timed_video_frames()
+        return {**frames, self.wrist_recording_name: self.wrist_recording.pair(stamps["top"]).rgb}
+
+    def _close_wrist(self):
+        if self.wrist_recording is not None:
+            self.wrist_recording.close()
+            self.wrist_recording = None
+        self._paired_wrist = None
 
     def _video_report(self, video, error=None):
         directory = self.output / "videos"
@@ -81,21 +119,27 @@ class Backend:
         report = {"status": "completed" if error is None else "failed",
                   "fps": video.fps, "frames_per_camera": video.frames_written}
         if error is None:
-            report["files"] = {name: f"videos/{name}.mp4" for name in self.cameras}
+            report["files"] = {name: f"videos/{name}.mp4" for name in video.names}
+            if self.wrist_recording is not None:
+                report["pairing"] = {"clock": "host_monotonic_ns", "reference": "top",
+                                     "max_skew_ns": self.wrist_recording.skew_ns}
         else:
             report["error"] = f"{type(error).__name__}: {error}"
         atomic(directory / "recording.json", report)
 
     def finish_video(self):
         video, self.video = self.video, None
-        if video is None:
-            return
         try:
+            if video is None:
+                return
             video.close()
         except BaseException as exc:
             self._video_report(video, error=exc)
             raise
-        self._video_report(video)
+        else:
+            self._video_report(video)
+        finally:
+            self._close_wrist()
 
     def select_arm(self, arm):
         if arm is None and len(self.arms) == 1:
@@ -203,6 +247,12 @@ class Backend:
 
     def capture_into(self, root, refresh=False):
         views, state = self.acquire() if refresh else self.snapshot()
+        wrist = None
+        if self.wrist_recording is not None:
+            top_ns = next(view["timing"]["exposure_ns"] for view in views if view["view_id"] == "top")
+            if self._paired_wrist is None or self._paired_wrist[0] != top_ns:
+                self._paired_wrist = top_ns, self.wrist_recording.pair(top_ns)
+            _, wrist = self._paired_wrist
         p = register_views(
             root,
             views,
@@ -216,20 +266,35 @@ class Backend:
             },
         )
         path, packet, _ = load(root, p["capture"])
+        if wrist is not None:
+            from PIL import Image
+
+            name = self.wrist_recording_name
+            metadata = wrist.metadata(top_ns, name)
+            Image.fromarray(wrist.rgb).save(path.parent / metadata["rgb_uri"])
+            packet["metadata"]["recording_views"] = {name: metadata}
+            atomic(path, packet)
+            p["metadata"] = packet["metadata"]
         self.packets[self.step] = (path.parent, packet)
         return p
 
     def artifact(self, name, step=-1):
-        index = self.step if step == -1 else step
-        if index == self.step and index not in self.packets:
-            self.capture_into(self.output / "feedback")
-        folder, packet = self.packets[index]
+        with self.lock:
+            step = self.step if step == -1 else step
+            # A refused command can advance the receipt counter without
+            # triggering CodeWorld's post-action observation.
+            if step == self.step and step not in self.packets:
+                self.capture_into(self.output / "feedback")
+            folder, packet = self.packets[step]
         for view in packet["views"]:
             if name == view["view_id"] + ".png":
                 return (folder / view["rgb_uri"]).read_bytes()
+        recording = packet["metadata"].get("recording_views", {}).get(Path(name).stem)
+        if recording is not None and name == recording["rgb_uri"]:
+            return (folder / name).read_bytes()
         raise ValueError(f"Unknown image {name}")
 
-    def check_planned_path(self, waypoints, arm=None):
+    def check_planned_path(self, waypoints, arm=None, command=None):
         """Check the measured start and motor targets, including the other arm’s hold command."""
         arm = self.select_arm(arm)
         if not waypoints:
@@ -255,7 +320,26 @@ class Backend:
             if set(others) - (set(self.arms) - {arm}):
                 raise ValueError("Invalid other arm in planned path")
             actions.append(joint_fields({arm: point, **others}))
-        return self.checker(raw, actions, phase="planned_hardware_path")
+        verdict = self.checker(raw, actions, phase="planned_hardware_path")
+        if verdict["status"] != "CLEAR" or not self.config.get("manual_motion_review"):
+            return verdict
+        reviews = self.output / "approvals"
+        if not reviews.is_dir():
+            return {"status": "BLOCKED", "reason": "Manual motion review directory is unavailable"}
+        request_id = uuid.uuid4().hex
+        path = reviews / f"motion-{self.step + 1:04d}-{request_id}.json"
+        decision = path.with_suffix(".decision.json")
+        atomic(path, {"id": request_id, "command": command, "check": verdict,
+                      "measured_start": start, "waypoints": waypoints})
+        deadline = time.monotonic() + 175
+        while not self.stopped and time.monotonic() < deadline:
+            if decision.is_file():
+                answer = read_approval(decision)
+                if answer == {"id": request_id, "action": "accept"}:
+                    return {**verdict, "manual_reviewed": True}
+                break
+            time.sleep(.15)
+        return {"status": "BLOCKED", "reason": "No approval for this specific motion"}
 
     def set_motion_checker(self, checker):
         self.checker = checker
@@ -269,6 +353,8 @@ class Backend:
         with self.lock:
             if self.stopped or self.step >= self.limit:
                 raise RuntimeError("Episode stopped or action budget exhausted")
+            if self.config.get("observation_only"):
+                raise RuntimeError("This calibration profile is for observations only")
             if self.video is not None:
                 self.video.check()
             arm = self.select_arm(args.get("arm"))
@@ -294,19 +380,80 @@ class Backend:
             else:
                 raise ValueError(f"Unknown tool {tool}")
             command["arm"] = arm
+            descent = command["kind"] == "move" and args.get("placement", False)
+            if descent:
+                command["placement"] = True
+            final_release = command["kind"] == "grip" and args.get("final_release", False)
+            if final_release:
+                command["final_release"] = True
+            if self.config.get("manual_motion_review") and self.checker is None:
+                raise RuntimeError("Manual motion review requires a scene collision checker")
             step = self.step + 1
             receipt_path = self.output / f"action-{step:04}.json"
             atomic(receipt_path, {"step": step, "command": command, "status": "dispatched"})
+            strict_grip = self.single_grasp_attempt and command["kind"] == "grip"
+            grip = (self.single_placement or strict_grip) and command["kind"] == "grip"
             try:
-                if mode in ("line", "home") and mode not in self.motion_modes():
+                closing = grip and args["gripper"] > 0
+                if self.final_release_locked:
+                    receipt = {"status": "blocked", "moved": False,
+                               "message": "Cover released; all subsequent physical actions are locked"}
+                elif final_release and (not self.lock_after_final_release or args["gripper"] >= 0):
+                    receipt = {"status": "blocked", "moved": False,
+                               "message": "Final release is only available as an opening in the cup task"}
+                elif strict_grip and (self.placement_released or (closing and self.grasp_attempted)):
+                    receipt = {"status": "blocked", "moved": False,
+                               "message": "Single grasp or release attempt already used"}
+                elif descent and (
+                    not (self.require_placement_descent or self.single_placement)
+                    or not (self.grasp_attempted or self.grasp_contact)
+                    or self.placement_released
+                    or self.checker is None
+                ):
+                    receipt = {"status": "blocked", "moved": False,
+                               "message": "Checked placement descent is available after grasping and before release"}
+                elif (self.require_placement_descent and strict_grip and not closing and
+                      self.grasp_attempted and not self.descent_reached):
+                    receipt = {"status": "blocked", "moved": False,
+                               "message": "Placement opening requires reaching a checked descent target"}
+                elif grip and self.placement_released and closing:
+                    receipt = {"status": "blocked", "moved": False,
+                               "message": "Placement release already used; further closing is blocked"}
+                elif mode in ("line", "home") and mode not in self.motion_modes():
                     receipt = {"status": "blocked", "moved": False,
                                "message": f"Checked {mode} planner unavailable"}
                 else:
-                    receipt = self.adapter.execute_action(
-                        command, partial(self.check_planned_path, arm=arm) if self.checker else None
-                    )
+                    check = (partial(self.check_planned_path, arm=arm, command=command)
+                             if self.checker else None)
+                    releasing = strict_grip and not closing and self.grasp_attempted
+                    if strict_grip:
+                        if closing:
+                            self.grasp_attempted = True
+                        elif releasing and not self.require_placement_descent:
+                            self.placement_released = True
+                    receipt = self.adapter.execute_action(command, check)
+                    if final_release:
+                        self.final_release_locked = (
+                            receipt["status"] == "completed" or receipt.get("moved") is not False
+                        )
+                        receipt["final_release_locked"] = self.final_release_locked
+                    if descent:
+                        self.descent_reached = receipt["status"] == "completed"
+                    elif command["kind"] in {"move", "home"} and receipt.get("moved") is not False:
+                        self.descent_reached = False
+                    if releasing and self.require_placement_descent:
+                        self.placement_released = (
+                            receipt["status"] == "completed" or receipt.get("moved") is not False
+                        )
                 if receipt["status"] not in {"completed", "blocked", "failed"}:
                     raise ValueError("Unrecognized controller receipt")
+                if grip:
+                    if args["gripper"] > 0 and receipt.get("contact_confirmed") is True:
+                        self.grasp_contact = True
+                    elif (not strict_grip and self.grasp_contact and args["gripper"] < 0 and
+                          receipt.get("measured_displacement", {}).get("width_change_m", 0) > 0):
+                        self.placement_released = True
+                    receipt["placement_release_used"] = self.placement_released
                 atomic(receipt_path, {"step": step, "command": command, "receipt": receipt})
             except BaseException as exc:
                 self.last_action = {"step": step, "arm": arm, "status": "unknown",
@@ -356,7 +503,12 @@ class Backend:
     def close(self):
         try:
             if not self.stopped:
-                self.cancel()
+                stop_for_close = getattr(self.adapter, "stop_for_close", None)
+                if stop_for_close is None:
+                    self.cancel()
+                else:
+                    self.stopped = True
+                    stop_for_close()
         finally:
             try:
                 self.finish_video()

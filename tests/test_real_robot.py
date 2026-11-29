@@ -4,12 +4,14 @@ import numpy as np
 import pytest
 from codeworld.robot_assets import export_robot
 from codeworld.world import read
+from pyrualean.arms import ArmToolkit
 from pyrualean.play import play_episode
 
 from real_robot import __main__ as cli
 from real_robot.__main__ import DATA, demo
 from real_robot.host import Cell, boot
-from real_robot.scene import resolve_asset
+from real_robot.robot import PhysicalRobot
+from real_robot.scene import prepare, resolve_asset
 
 REPLAY = DATA / "configs/replay.json"
 
@@ -52,6 +54,89 @@ def test_demo_and_capture(tmp_path):
     )
 
 
+def test_bowl_scene_reconstructs_once_and_refreshes_only_task_objects(tmp_path, monkeypatch):
+    import trimesh
+
+    from codeworld.storage import from_meshes
+    from codeworld.world import World, atomic
+    from real_robot import scene
+    from real_robot.insert_tube import BOWL_OBJECTS
+
+    cfg = read(REPLAY)
+    cfg["driver"]["records"] = [str((REPLAY.parent / p).resolve()) for p in cfg["driver"]["records"]]
+    del cfg["prior_world"]
+    cache = tmp_path / "cached"
+    cfg.update(robot_asset={"urdf": "dummy"}, reconstruction={"runtime": "dummy", "visible_objects": BOWL_OBJECTS},
+               publish_prior_world=str(cache), pose_refresh_object_ids=list(BOWL_OBJECTS))
+    config = tmp_path / "config.json"
+    mesh = tmp_path / "objects.glb"
+    trimesh.creation.box(extents=[.03] * 3).export(mesh)
+    recon_calls = []
+
+    def reconstruct(_observation_root, _capture, _robot, output, options, **_kwargs):
+        assert options["visible_objects"] == BOWL_OBJECTS
+        recon_calls.append(output)
+        return from_meshes({oid: {"mesh": mesh, "movable": True}
+                            for oid in (*BOWL_OBJECTS, "distractor")}, output, frame=cfg["frame"])
+
+    monkeypatch.setattr(scene, "reconstruct", reconstruct)
+    monkeypatch.setattr(scene, "export_robot", lambda *_: mesh)
+
+    def prepare_run(name):
+        atomic(config, cfg)
+        output = tmp_path / name
+        output.mkdir()
+        backend, _ = boot(Cell("stack-bowl", "Stack the bowl."), output, config_path=config)
+        try:
+            return prepare(config, robo=PhysicalRobot(backend), robot="physical",
+                           out_dir=output, scratch=output / "workspace")
+        finally:
+            backend.close()
+
+    _, _, first = prepare_run("first")
+    cached = World(cache)
+    cached.verify_binding()
+    assert first["mode"] == "fresh_calibrated_rgb"
+    del cfg["publish_prior_world"]
+    cfg.update(prior_world=str(cache), refresh_prior_movable_poses=True)
+    _, _, second = prepare_run("second")
+    assert len(recon_calls) == 1
+    assert second["mode"] == "imported_prior"
+    assert second["initial_pose_refresh_objects"] == ["bowl", "inverted_cup"]
+    assert World(second["world"]).manifest["geometry_revision"] == cached.manifest["geometry_revision"]
+
+
+def test_pre_dispatch_refusal_preserves_codeworld_flow(tmp_path, monkeypatch):
+    host, _ = boot(Cell("test", "test"), tmp_path, config_path=REPLAY)
+    try:
+        robot = PhysicalRobot(host)
+        bindings, _, _ = prepare(
+            REPLAY, robo=robot, robot="physical", out_dir=tmp_path, scratch=tmp_path / "workspace"
+        )
+        world = bindings["world"]
+        ArmToolkit(robot, arm="cells", workspace=tmp_path / "workspace",
+                   bindings=bindings, interaction=world)
+        execute = host.adapter.execute_action
+        refusal = {"status": "blocked", "moved": False, "message": "Path check rejected"}
+        with monkeypatch.context() as patch:
+            patch.setattr(host.adapter, "execute_action", lambda *_: refusal)
+            world.read_context()
+            assert robot.set_gripper(.03)["moved"] is False
+        assert host.adapter.commands == []
+        assert read(tmp_path / "action-0001.json")["receipt"] == refusal
+        assert world.read_context()["interaction"]["pending_update"] is None
+        assert robot.image("fixed").size
+
+        assert robot.set_gripper(.03)["reached"] is True
+        context = world.read_context()
+        capture = context["interaction"]["pending_update"]["capture"]
+        world.commit_step(capture, expected_revision=context["revision"],
+                          note="Reviewed the recorded response to the dispatched action.")
+        assert world.read_context()["interaction"]["updated_count"] == 1
+    finally:
+        host.close()
+
+
 def test_state_failure_does_not_reissue_command(tmp_path, monkeypatch):
     host, _ = boot(Cell("test", "test"), tmp_path, config_path=REPLAY)
 
@@ -67,6 +152,155 @@ def test_state_failure_does_not_reissue_command(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         host.execute_tool("grip", {"opening": 1})
     assert host.env_steps() == 1
+
+
+def test_single_placement_blocks_regrasp_after_measured_release(tmp_path, monkeypatch):
+    host, _ = boot(Cell("insert", "Place one tube."), tmp_path, config_path=REPLAY)
+    host.single_placement = True
+    dispatched = []
+    receipts = iter([
+        {"status": "completed", "moved": True, "measured_displacement": {"width_change_m": .02}},
+        {"status": "completed", "moved": True, "contact_confirmed": True},
+        {"status": "blocked", "moved": False},
+        {"status": "completed", "moved": True, "measured_displacement": {"width_change_m": .02}},
+        {"status": "completed", "moved": True},
+    ])
+
+    def execute(command, _check=None):
+        if command["kind"] == "stop":
+            return
+        dispatched.append(command)
+        return next(receipts)
+
+    monkeypatch.setattr(host.adapter, "execute_action", execute)
+    open_jaw = {"arm": "right", "gripper": -1, "opening": .5}
+    close_jaw = {"arm": "right", "gripper": 1, "opening": 0}
+    try:
+        assert not host.execute_tool("grip", open_jaw)["placement_release_used"]
+        assert not host.execute_tool("grip", close_jaw)["placement_release_used"]
+        assert not host.execute_tool("grip", open_jaw)["placement_release_used"]
+        assert host.execute_tool("grip", open_jaw)["placement_release_used"]
+        blocked = host.execute_tool("grip", close_jaw)
+        assert blocked["blocked"] and blocked["placement_release_used"] and not blocked["moved"]
+        assert len(dispatched) == 4
+        assert host.execute_tool("grip", {**open_jaw, "opening": .8})["reached"]
+    finally:
+        host.close()
+
+
+def test_single_grasp_attempt_blocks_retries_even_without_contact(tmp_path, monkeypatch):
+    host, _ = boot(Cell("tube-on-bowl", "Place one tube."), tmp_path, config_path=REPLAY)
+    host.single_grasp_attempt = True
+    dispatched = []
+
+    def execute(command, _check=None):
+        if command["kind"] == "grip":
+            dispatched.append(command["gripper_width_m"])
+            return {"status": "completed", "moved": False, "contact_confirmed": False}
+
+    monkeypatch.setattr(host.adapter, "execute_action", execute)
+    open_jaw = {"arm": "right", "gripper": -1, "opening": 1}
+    close_jaw = {"arm": "right", "gripper": 1, "opening": 0}
+    try:
+        assert host.execute_tool("grip", open_jaw)["reached"]
+        assert host.execute_tool("grip", close_jaw)["reached"]
+        assert host.execute_tool("grip", close_jaw)["blocked"]
+        assert host.execute_tool("grip", open_jaw)["placement_release_used"]
+        assert host.execute_tool("grip", open_jaw)["blocked"]
+        assert host.execute_tool("grip", close_jaw)["blocked"]
+        assert dispatched == [host.max_widths["right"], 0, host.max_widths["right"]]
+    finally:
+        host.close()
+
+
+def test_cup_final_release_locks_motion_and_gripper(tmp_path, monkeypatch):
+    host, _ = boot(Cell("cup-over-tower", "Cover the tower."), tmp_path, config_path=REPLAY)
+    host.lock_after_final_release = True
+    dispatched = []
+
+    def execute(command, _check=None):
+        if command["kind"] != "stop":
+            dispatched.append(command)
+            return {"status": "completed", "moved": True}
+
+    monkeypatch.setattr(host.adapter, "execute_action", execute)
+    open_jaw = {"arm": "right", "gripper": -1, "opening": 1}
+    close_jaw = {"arm": "right", "gripper": 1, "opening": 0}
+    try:
+        assert host.execute_tool("grip", close_jaw)["reached"]
+        assert host.execute_tool("grip", open_jaw)["reached"]
+        assert host.execute_tool("grip", close_jaw)["reached"]
+        assert host.execute_tool("grip", {**open_jaw, "final_release": True})["final_release_locked"]
+        target = np.eye(4).tolist()
+        assert host.execute_tool("move_pose", {"arm": "right", "T_W_tcp": target})["blocked"]
+        assert host.execute_tool("move_pose", {"arm": "right", "path": "home"})["blocked"]
+        assert host.execute_tool("grip", close_jaw)["blocked"]
+        assert len(dispatched) == 4
+    finally:
+        host.close()
+
+
+def test_bowl_descent_can_use_placement_marker(tmp_path, monkeypatch):
+    host, _ = boot(Cell("stack-bowl", "Stack the bowl."), tmp_path, config_path=REPLAY)
+    host.single_placement = True
+    host.checker = object()
+    dispatched = []
+
+    def execute(command, check=None):
+        if command["kind"] != "stop":
+            assert check is not None
+            dispatched.append(command["kind"])
+        return {"status": "completed", "moved": True, "contact_confirmed": True}
+
+    monkeypatch.setattr(host.adapter, "execute_action", execute)
+    descent = {"arm": "right", "T_W_tcp": np.eye(4).tolist(), "placement": True}
+    try:
+        assert host.execute_tool("move_pose", descent)["blocked"]
+        assert host.execute_tool("grip", {"arm": "right", "gripper": 1, "opening": 0})["reached"]
+        assert host.execute_tool("move_pose", descent)["reached"]
+        assert dispatched == ["grip", "move"]
+    finally:
+        host.close()
+
+
+def test_placement_can_retry_until_release(tmp_path, monkeypatch):
+    host, _ = boot(Cell("tube-on-yellow-block", "Place one tube."), tmp_path, config_path=REPLAY)
+    host.single_grasp_attempt = host.require_placement_descent = True
+    host.checker = object()
+    dispatched = []
+    move_results = iter([
+        {"status": "blocked", "moved": False, "message": "Planner returned no waypoints"},
+        {"status": "completed", "moved": True},
+    ])
+
+    def execute(command, check=None):
+        if command["kind"] == "stop":
+            return
+        assert check is not None
+        dispatched.append(command["kind"])
+        if command.get("placement"):
+            return next(move_results)
+        return {"status": "completed", "moved": True, "contact_confirmed": True}
+
+    monkeypatch.setattr(host.adapter, "execute_action", execute)
+    close_jaw = {"arm": "right", "gripper": 1, "opening": 0}
+    open_jaw = {"arm": "right", "gripper": -1, "opening": 1}
+    target = np.eye(4)
+    target[:3, 3] = [.3, .1, .1]
+    descent = {"arm": "right", "T_W_tcp": target.tolist(), "placement": True}
+    try:
+        assert host.execute_tool("grip", close_jaw)["reached"]
+        assert host.execute_tool("grip", open_jaw)["blocked"]
+        assert host.execute_tool("move_pose", descent)["blocked"]
+        assert host.execute_tool("grip", open_jaw)["blocked"]
+        assert host.execute_tool("move_pose", descent)["reached"]
+        assert host.execute_tool("grip", open_jaw)["placement_release_used"]
+        assert host.execute_tool("move_pose", descent)["blocked"]
+        assert host.execute_tool("grip", open_jaw)["blocked"]
+        assert host.execute_tool("grip", close_jaw)["blocked"]
+        assert dispatched == ["grip", "move", "move", "grip"]
+    finally:
+        host.close()
 
 
 def test_stale_image_and_state(tmp_path, monkeypatch):
@@ -92,10 +326,51 @@ def test_bimanual_bundled_piper_models(tmp_path):
     assert 1.5 < scene.extents[0] < 2.5
 
 
-def test_agent_entry_with_scripted_transport(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("object_id", "role", "movable", "excluded"), [
+    ("wall", "rigid_object", False, True),
+    ("rear_wall", "rigid_object", False, True),
+    ("wall_bracket", "rigid_object", False, False),
+    ("wall", "fixed_obstacle", False, False),
+    ("wall", "rigid_object", True, False),
+])
+def test_live_collision_exclusions_keep_other_objects_checked(
+    tmp_path, object_id, role, movable, excluded
+):
+    pytest.importorskip("fcl")
+    import trimesh
+
+    from codeworld.collision import SceneCollision
+    from codeworld.storage import from_meshes
+
+    mesh = tmp_path / "block.glb"
+    trimesh.Trimesh(
+        vertices=[[-.105, -.5, -.1], [-.105, .5, -.1], [-.105, .5, .5], [-.105, -.5, .5]],
+        faces=[[0, 1, 2], [0, 2, 3]],
+    ).export(mesh)
+    world = from_meshes({
+        object_id: {"mesh": mesh, "T_W_object": np.eye(4), "role": role, "movable": movable}
+    }, tmp_path / "scene")
+    config = DATA / "configs/piper_collision.json"
+    spec = resolve_asset(read(config)["collision"]["robot_spec"], config.parent)
+    spec["bases"] = {"right": np.eye(4)}
+    checker = SceneCollision(world, spec, exclude_object_ids=["wall", "rear_wall"])
+    state = {"right_arm_joint_state": [0.] * 6, "right_ee_joint_state": [.5]}
+
+    verdict = checker.check(state, [])
+    assert verdict["status"] == ("CLEAR" if excluded else "COLLISION")
+    assert verdict["excluded_objects"] == ([object_id] if excluded else [])
+    assert world.objects() == [object_id]
+    fixed_guard = SceneCollision(world, spec, exclude_object_ids=["wall", "rear_wall"], fixed_only=True)
+    verdict = fixed_guard.check(state, [])
+    assert verdict["coverage"] == "sampled_URDF_and_fixed_obstacles"
+    assert verdict["status"] == ("CLEAR" if excluded or movable else "COLLISION")
+
+
+@pytest.mark.parametrize("policy", ["codeworld", "pyrualean"])
+def test_agent_entry_with_scripted_transport(tmp_path, monkeypatch, policy):
     monkeypatch.chdir(tmp_path)  # PyRUA runs cells in the episode workspace.
-    actions = iter(
-        [
+    if policy == "codeworld":
+        cells = [
             ("python", {"code": "world.read_context(); print(robo.set_gripper(.03))"}),
             (
                 "python",
@@ -103,16 +378,22 @@ def test_agent_entry_with_scripted_transport(tmp_path, monkeypatch):
                     "code": "c=world.read_context(); world.commit_step(c['interaction']['pending_update']['capture'],expected_revision=c['revision'],note='recording reviewed',unresolved={'item':'uncertain'})"
                 },
             ),
-            ("finish", {"status": "stuck", "summary": "fixture playback finished"}),
         ]
-    )
+    else:
+        cells = [
+            ("python", {"code": "c=robo.camera_calibration('fixed'); "
+                                "im=robo.image('fixed'); assert c['image_size']==list(im.shape[:2][::-1]); "
+                                "print(robo.set_gripper(.03))"}),
+        ]
+    actions = iter([*cells, ("finish", {"status": "stuck", "summary": "fixture playback finished"})])
 
     from pyrualean import mcp_server
 
     server_class = mcp_server.ArmMcpServer
 
     def check_server(toolkit, **kwargs):
-        assert toolkit.finish_recovery is not None
+        assert (toolkit.finish_recovery is not None) == (policy == "codeworld")
+        assert ("world" in toolkit._bindings) == (policy == "codeworld")
         assert kwargs["annotations"] == {
             "readOnlyHint": False, "destructiveHint": True, "openWorldHint": True
         }
@@ -145,8 +426,8 @@ def test_agent_entry_with_scripted_transport(tmp_path, monkeypatch):
         runtime="openai",
         base_url="http://unused",
         openai_options={"transport": transport, "retries": 0},
-        boot_options={"config_path": str(REPLAY)},
-        codeworld_config=str(REPLAY),
+        boot_options={"config_path": str(REPLAY), "policy": policy},
+        codeworld_config=str(REPLAY) if policy == "codeworld" else None,
         budget_s=30,
     )
     assert result["status"] == "completed", result["error"]
@@ -155,7 +436,11 @@ def test_agent_entry_with_scripted_transport(tmp_path, monkeypatch):
     assert "The TCP is the grasp center" in prompt
     assert "action budget" in prompt
     assert result["finish"]["status"] == "stuck"
-    assert result["codeworld"]["final_interaction"]["updated_count"] == 1
+    if policy == "codeworld":
+        assert result["codeworld"]["final_interaction"]["updated_count"] == 1
+    else:
+        assert "codeworld" not in result and "world.read_context" not in prompt
+        assert (tmp_path / "agent/action-0001.json").is_file()
     assert result["environment_success"] is None
 
 

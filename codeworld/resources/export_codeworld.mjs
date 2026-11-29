@@ -110,6 +110,34 @@ try {
   const result = await page.evaluate(async () => {
     const scene = window.scene || window.__lastScene;
     if (!scene) throw new Error('Viewer does not expose its Three.js scene');
+    const {Source} = await import('/.render-tools/node_modules/three/build/three.module.js');
+    // Three.js combines these two maps through canvas.drawImage during GLB
+    // export, which cannot consume the raw image of a procedural DataTexture.
+    const converted = new Map();
+    scene.traverse(node => {
+      const materials = Array.isArray(node.material) ? node.material : [node.material];
+      for (const material of materials.filter(Boolean)) {
+        for (const slot of ['metalnessMap', 'roughnessMap']) {
+          const texture = material[slot];
+          if (!texture?.isDataTexture) continue;
+          const {data, width, height} = texture.image;
+          if (!(data instanceof Uint8Array) || data.length !== width * height * 4) continue;
+          if (!converted.has(texture)) {
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            canvas.getContext('2d').putImageData(
+              new ImageData(new Uint8ClampedArray(data), width, height), 0, 0
+            );
+            const copy = texture.clone();
+            copy.isDataTexture = false;
+            copy.source = new Source(canvas);
+            converted.set(texture, copy);
+          }
+          material[slot] = converted.get(texture);
+        }
+      }
+    });
     const {GLTFExporter} = await import('/.render-tools/node_modules/three/examples/jsm/exporters/GLTFExporter.js');
     const data = await new GLTFExporter().parseAsync(scene, {binary:true});
     const base64 = await new Promise(resolve => {

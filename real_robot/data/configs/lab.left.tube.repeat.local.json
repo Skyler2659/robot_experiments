@@ -1,0 +1,333 @@
+{
+  "backend": "lab",
+  "frame": "right_piper_base",
+  "video_fps": 15,
+  "driver": {
+    "robot_type": "piper_follower",
+    "robot_id": "left_piper_insert",
+    "cameras": {
+      "top": {
+        "type": "intelrealsense",
+        "serial_number_or_name": "262722071260",
+        "width": 1920,
+        "height": 1080,
+        "fps": 15,
+        "color_mode": "rgb",
+        "use_depth": false,
+        "rotation": 0,
+        "warmup_s": 2
+      }
+    },
+    "camera_map": {
+      "top": "top"
+    },
+    "robot_options": {
+      "can_name": "left_follower"
+    },
+    "motor_keys": {
+      "left": [
+        "joint_1.pos",
+        "joint_2.pos",
+        "joint_3.pos",
+        "joint_4.pos",
+        "joint_5.pos",
+        "joint_6.pos",
+        "gripper.pos"
+      ]
+    },
+    "state_scale": [
+      1.7453292519943296e-05,
+      1.7453292519943296e-05,
+      1.7453292519943296e-05,
+      1.7453292519943296e-05,
+      1.7453292519943296e-05,
+      1.7453292519943296e-05,
+      1e-06
+    ],
+    "action_scale": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "site_module": "real_robot.piper_realsense_site",
+    "flange_fk": "piper_urdf",
+    "motion_timeout_s": 40
+  },
+  "cameras": {
+    "top": {
+      "mount": "fixed",
+      "K": [
+        [
+          1356.7672119140625,
+          0.0,
+          961.518310546875
+        ],
+        [
+          0.0,
+          1353.9486083984375,
+          553.8738403320312
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "image_size": [
+        1920,
+        1080
+      ],
+      "T_W_camera": [
+        [
+          0.018503909020386174,
+          0.8547509605507445,
+          -0.5187083966821289,
+          0.6597599275727752
+        ],
+        [
+          0.9998279327389614,
+          -0.016497513192851133,
+          0.008481566682350504,
+          0.33005147007040464
+        ],
+        [
+          -0.0013077713487916127,
+          -0.5187760860872751,
+          -0.8549091543772753,
+          0.6784439567126257
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "view_tolerance_ns": 15000000,
+  "state_tolerance_ns": 15000000,
+  "robot_asset": {
+    "urdf": "../assets/piper_description/urdf/piper_description.urdf",
+    "packages": {
+      "piper_description": "../assets/piper_description"
+    },
+    "instances": [
+      {
+        "arm": "right",
+        "joints": {
+          "joint1": {
+            "state": "right.joints.0"
+          },
+          "joint2": {
+            "state": "right.joints.1"
+          },
+          "joint3": {
+            "state": "right.joints.2"
+          },
+          "joint4": {
+            "state": "right.joints.3"
+          },
+          "joint5": {
+            "state": "right.joints.4"
+          },
+          "joint6": {
+            "state": "right.joints.5"
+          },
+          "joint7": {
+            "state": "right.gripper_width_m",
+            "scale": 0.5
+          },
+          "joint8": {
+            "state": "right.gripper_width_m",
+            "scale": -0.5
+          }
+        }
+      }
+    ]
+  },
+  "reconstruction": {
+    "runtime": "../../../runtime",
+    "model": "gpt-6-astra",
+    "reasoning": "high"
+  },
+  "arms": {
+    "left": {
+      "T_W_base": [
+        [
+          0.9991678253821752,
+          -0.019016822310246536,
+          0.03608347530761119,
+          -0.01740667287369546
+        ],
+        [
+          0.018750174253068998,
+          0.9997944426336483,
+          0.007713847571167817,
+          0.6955930965426893
+        ],
+        [
+          -0.03622275095204702,
+          -0.007030856853339342,
+          0.9993190078075037,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "T_flange_tcp": [
+        [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          0.095
+        ],
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0
+        ]
+      ],
+      "max_gripper_width_m": 0.08
+    }
+  },
+  "calibration_status": {
+    "status": "top_recalibrated_using_configured_table_height",
+    "camera_serial": "262722071260",
+    "intrinsics_source": "/home/embodied/zhoukr/robo_age/calibration/realsense_intrinsics_262722071260_1920x1080.json",
+    "right_extrinsics_source": "/data/jlb/robot_experiments/runs/top-recalibration-02/calibration.json",
+    "right_reprojection_rmse_px": 0.15074641200172562,
+    "right_board_mount_assumption": "Board A has the same pose relative to each robot base.",
+    "T_W_leftbase": [
+      [
+        0.9991678253821752,
+        -0.019016822310246536,
+        0.03608347530761119,
+        -0.01740667287369546
+      ],
+      [
+        0.018750174253068998,
+        0.9997944426336483,
+        0.007713847571167817,
+        0.6955930965426893
+      ],
+      [
+        -0.03622275095204702,
+        -0.007030856853339342,
+        0.9993190078075037,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "distortion_model": "distortion.inverse_brown_conrady",
+    "dist_coeffs": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "right_holdout_reprojection_rmse_px": 0.17254722816335474,
+    "left_historical_extrinsics_source": "/home/embodied/zhoukr/robo_age/calibration/outputs/left_arm/camera_to_base.json",
+    "left_historical_reprojection_rmse_px": 0.6801294088363647
+  },
+  "table_height_m": -0.012,
+  "tool_geometry_source": {
+    "source": "user supplied 2026-11-23",
+    "flange_to_tcp_m": 0.095,
+    "translation_axis": "flange local +Z",
+    "rotation_offset": "identity (assumed aligned TCP axes)",
+    "table_height_m": -0.012,
+    "left_transfer_check": "runs/left-lemon-top-ik/plan.json"
+  },
+  "collision": {
+    "exclude_object_ids": [
+      "wall",
+      "rear_wall"
+    ],
+    "robot_spec": {
+      "urdf": "../assets/piper_description/urdf/piper_description.urdf",
+      "packages": {
+        "piper_description": "../assets/piper_description"
+      },
+      "joint_names": [
+        "joint1",
+        "joint2",
+        "joint3",
+        "joint4",
+        "joint5",
+        "joint6"
+      ],
+      "ee_link": "link6",
+      "finger_joints": [
+        "joint7",
+        "joint8"
+      ],
+      "finger_links": [
+        "link7",
+        "link8"
+      ],
+      "finger_scale_m": 0.04,
+      "finger_scales_m": {
+        "joint7": 0.04,
+        "joint8": -0.04
+      }
+    }
+  },
+  "prior_world": "/data/jlb/robot_experiments/runs/right-tube-wall-filter-repeat/scene-input",
+  "reuse_world_by_default": true,
+  "manual_motion_review": false,
+  "recording_wrist": {
+    "view_id": "l_wrist",
+    "serial_number": "263222075317",
+    "image_size": [
+      1280,
+      720
+    ],
+    "K": [
+      [
+        910.687255859375,
+        0,
+        644.1722412109375
+      ],
+      [
+        0,
+        909.2532958984375,
+        372.5763854980469
+      ],
+      [
+        0,
+        0,
+        1
+      ]
+    ],
+    "fps": 15,
+    "max_skew_ms": 75
+  }
+}

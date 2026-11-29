@@ -1,6 +1,7 @@
 """Offline tests of the lab adapter against the deployment client's LeRobot contract."""
 
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,6 +12,42 @@ SIDES = ("left", "right")
 CAMERAS = ("top", "l_wrist", "r_wrist")
 JOINT_SCALE = np.pi / 180_000
 WIDTH_SCALE = 1e-6
+
+
+def test_piper_detects_thin_bowl_contact_without_accepting_empty_grip(monkeypatch):
+    from real_robot import piper_realsense_site as site_module
+
+    now = 100.0
+    monkeypatch.setattr(site_module.time, "time", lambda: now)
+    feedback = SimpleNamespace(timestamp=now, msg=SimpleNamespace(
+        mode="width", status_code=64, value=.0052, force=-1.68,
+    ))
+    bus = SimpleNamespace(gripper=SimpleNamespace(get_gripper_status=lambda: feedback))
+    robot = SimpleNamespace(cameras={"top": object()}, bus=bus, action_features={})
+    cfg = {"motor_keys": {"right": []}}
+    insert = site_module.SinglePiper(robot, cfg)
+    bowl = site_module.SinglePiper(robot, {**cfg, "site_grip_contact_min_width_m": .003})
+    measured = {"right": [0.] * 6 + [.0052]}
+    assert not site_module.grip_contact(insert, "right", 0., measured)
+    assert not site_module.grip_contact(bowl, "right", 0., measured)
+    now += .16
+    feedback.timestamp = now
+    assert site_module.grip_contact(bowl, "right", 0., measured)
+    feedback.msg.force = 0.
+    assert not site_module.grip_contact(bowl, "right", 0., measured)
+    feedback.msg.force = -1.68
+    feedback.msg.value = .001
+    measured["right"][-1] = .001
+    assert not site_module.grip_contact(bowl, "right", 0., measured)
+
+
+def test_piper_sync_timeout_reports_source_status():
+    from real_robot.piper_realsense_site import SinglePiper
+
+    robot = SimpleNamespace(cameras={"top": object()}, bus=object(), action_features={})
+    site = SinglePiper(robot, {"motor_keys": {"right": []}})
+    with pytest.raises(TimeoutError, match=r"frames=0, matched=0.*last_frame_age_ms=None, last_can_age_ms=None"):
+        site._get_top(time.monotonic())
 
 
 def motor_names():
@@ -159,6 +196,30 @@ def test_lab_capture_rejects_unstamped_driver_packet(settings):
         adapter.close()
 
 
+def test_lab_capture_rectifies_only_configured_camera(settings):
+    cv2 = pytest.importorskip("cv2")
+    spec = {
+        "image_size": [6, 4],
+        "raw_K": [[3, 0, 3], [0, 3, 2], [0, 0, 1]],
+        "rectified_K": [[3, 0, 3], [0, 3, 2], [0, 0, 1]],
+        "D": [0.4, 0, 0, 0, 0],
+    }
+    settings["image_calibration"] = {"top": spec}
+    robot = RecordingRobot()
+    adapter = LabAdapter(settings, robot=robot)
+    try:
+        frames = adapter.read_images(-1)
+        raw = np.full((4, 6, 3), 5, np.uint8)
+        expected = cv2.undistort(raw, np.asarray(spec["raw_K"], float), np.asarray(spec["D"]))
+        np.testing.assert_array_equal(frames["top"].rgb, expected)
+        assert not np.array_equal(frames["top"].rgb, raw)
+        np.testing.assert_array_equal(frames["l_wrist"].rgb, np.full((4, 6, 3), 6, np.uint8))
+        assert frames["top"].exposure_ns == robot.exposure["top"]
+        assert robot.commands == []
+    finally:
+        adapter.close()
+
+
 def test_lab_planned_move_preserves_inactive_arm_and_checks_before_dispatch(settings):
     robot = RecordingRobot()
     site = Site()
@@ -176,7 +237,8 @@ def test_lab_planned_move_preserves_inactive_arm_and_checks_before_dispatch(sett
         return {"status": "COLLISION" if len(seen) == 1 else "CLEAR"}
 
     try:
-        assert adapter.execute_action(command, check)["status"] == "blocked"
+        refusal = adapter.execute_action(command, check)
+        assert refusal["status"] == "blocked" and refusal["moved"] is False
         assert robot.commands == []
         assert adapter.execute_action(command, check)["status"] == "completed"
         assert len(robot.commands) == 2
@@ -201,11 +263,13 @@ def test_lab_planned_move_preserves_inactive_arm_and_checks_before_dispatch(sett
     assert not robot.connected
 
 
-def test_lab_stop_interrupts_unreached_target(settings):
+@pytest.mark.parametrize("close", [False, True], ids=["explicit-stop", "close-during-motion"])
+def test_lab_stop_interrupts_unreached_target(settings, close):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     robot = RecordingRobot()
+    robot.holds_position_on_disconnect = True
     robot.follow = False
     dispatched = Event()
     send = robot.send_action
@@ -224,9 +288,14 @@ def test_lab_stop_interrupts_unreached_target(settings):
                 adapter.execute_action, {"kind": "grip", "arm": "left", "gripper_width_m": 0.06}
             )
             assert dispatched.wait(0.5)
-            adapter.execute_action({"kind": "stop"})
+            if close:
+                adapter.close()
+            else:
+                adapter.execute_action({"kind": "stop"})
             assert site.stops == 1
-            assert outcome.result(timeout=0.5)["status"] != "completed"
+            interrupted = outcome.result(timeout=0.5)
+            assert interrupted["status"] == "failed"
+            assert interrupted.get("moved") is not False
         assert len(robot.commands) == 1
     finally:
         adapter.close()
@@ -364,7 +433,9 @@ def test_timeout_stops_once_without_extra_motor_or_release_commands(settings, st
     assert len(robot.commands) == 1 and site.stops == 1 and not robot.connected
 
 
-def test_lab_host_captures_and_dispatches_checked_bimanual_path(tmp_path, settings, monkeypatch):
+@pytest.mark.parametrize("hold_on_close", [False, True], ids=["legacy-close", "hold-on-close"])
+def test_lab_host_captures_and_dispatches_checked_bimanual_path(tmp_path, settings, monkeypatch,
+                                                              hold_on_close):
     import json
 
     from real_robot import host, lab
@@ -374,6 +445,7 @@ def test_lab_host_captures_and_dispatches_checked_bimanual_path(tmp_path, settin
     cfg["driver"] = {**settings, "site_module": "local_test_controller"}
     site = Site()
     robot = RecordingRobot()
+    robot.holds_position_on_disconnect = hold_on_close
     monkeypatch.setattr(lab, "import_module", lambda name: site)
     monkeypatch.setattr(lab, "make_lab_robot", lambda settings: robot)
     for arm in cfg["arms"].values():
@@ -405,7 +477,7 @@ def test_lab_host_captures_and_dispatches_checked_bimanual_path(tmp_path, settin
         assert len(robot.commands) == 1
     finally:
         backend.close()
-    assert not robot.connected and site.stops == 1
+    assert not robot.connected and site.stops == (0 if hold_on_close else 1)
 
 
 def test_checked_line_and_home_validate_candidate_before_dispatch(settings):

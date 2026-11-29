@@ -489,6 +489,8 @@ def play_episode(
     images: str = "on-motion",
     feedback: str = "rich",
     codex_home: str | None = None,
+    codex_approval_dir: str | None = None,
+    codex_auto_approve: bool = False,
     max_attempts: int = 3,
     guides: bool = False,
     guides_dir: str | None = None,
@@ -737,6 +739,10 @@ def play_episode(
                 base_url=base_url,
                 api_key_env=api_key_env,
             )
+            if codex_approval_dir is not None:
+                client = Path(__file__).with_name("codex_manual_review.py")
+                mode = ["--auto-approve"] if codex_auto_approve else []
+                argv = [sys.executable, str(client), *mode, codex_approval_dir, *argv]
             if codex_home:
                 result["host"]["codex_home"] = env["CODEX_HOME"]
         elif runtime == "claude":
@@ -959,29 +965,42 @@ def play_episode(
         elif result["status"] != "codeworld_error":
             result["status"] = "error"
     finally:
-        if codeworld_config is not None and arm_toolkit is not None:
-            interaction_state = extension_bindings["world"]._loop.status()
-            result["codeworld"]["final_interaction"] = interaction_state
-            if interaction_state["pending_update"] is not None and result["status"] == "completed":
-                result["status"] = "world_update_incomplete"
-                result["reason"] = "agent ended with a pending post-action CodeWorld update"
         result["calls"] = len(ledger)
         result["stateful_calls"] = ledger.stateful_calls()
         result["env_steps"] = ledger.env_steps()
-        if arm_toolkit is not None:
-            result["tool_turns"] = len(arm_toolkit.turns)
-            (out_dir / "tool_turns.json").write_text(
-                json.dumps(arm_toolkit.turns, indent=2, ensure_ascii=False) + "\n"
-            )
-        ledger.write_jsonl(out_dir / "calls.jsonl")
-        if server is not None:
-            with contextlib.suppress(Exception):
-                server.stop()
-        stop_all(toolkit, daemons)
+        try:
+            if codeworld_config is not None and arm_toolkit is not None:
+                interaction_state = extension_bindings["world"]._loop.status()
+                result["codeworld"]["final_interaction"] = interaction_state
+                if interaction_state["pending_update"] is not None and result["status"] == "completed":
+                    result["status"] = "world_update_incomplete"
+                    result["reason"] = "agent ended with a pending post-action CodeWorld update"
+            if arm_toolkit is not None:
+                result["tool_turns"] = len(arm_toolkit.turns)
+                (out_dir / "tool_turns.json").write_text(
+                    json.dumps(arm_toolkit.turns, indent=2, ensure_ascii=False) + "\n"
+                )
+            ledger.write_jsonl(out_dir / "calls.jsonl")
+        except OSError as exc:
+            result["log_error"] = {"type": type(exc).__name__, "message": str(exc)}
+            result["status"] = "error"
+            if result["error"] is None:
+                result["error"] = result["log_error"]
+        finally:
+            if server is not None:
+                with contextlib.suppress(Exception):
+                    server.stop()
+            stop_all(toolkit, daemons)
         result["total_wall_s"] = time.perf_counter() - started
-        (out_dir / "result.json").write_text(
-            json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        try:
+            (out_dir / "result.json").write_text(
+                json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+        except OSError as exc:
+            result.setdefault("log_error", {"type": type(exc).__name__, "message": str(exc)})
+            result["status"] = "error"
+            if result["error"] is None:
+                result["error"] = result["log_error"]
     return result
 
 
